@@ -42,4 +42,4 @@ All writes fit in a single 20-byte BLE 4.0 ATT PDU (zero fragmentation). The 128
 
 ## License
 
-MIT Non-Commercial (MIT-NC) — see [`LICENSE`](LICENSE). Commercial use, sale, or paid distribution requires prior written permission from LumiMod.
+**MIT + NO CLAUDE License (MITNC-1.0)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`) — see [`LICENSE`](LICENSE). Based on [`the-shop/mitnc`](https://github.com/the-shop/mitnc).
