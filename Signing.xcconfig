@@ -1,0 +1,12 @@
+// Default public signing settings (safe to commit to GitHub).
+// To build for a physical iPhone with your own Apple Developer Team without
+// modifying Luminol.xcodeproj/project.pbxproj, create a gitignored
+// `Signing.xcconfig.local` alongside this file containing:
+//
+//   DEVELOPMENT_TEAM = YOUR_10_CHAR_TEAM_ID
+//   // Optional if com.lumimod.luminol is already claimed:
+//   // PRODUCT_BUNDLE_IDENTIFIER = com.yourname.luminol
+
+DEVELOPMENT_TEAM =
+
+#include? "Signing.xcconfig.local"

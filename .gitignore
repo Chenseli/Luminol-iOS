@@ -5,6 +5,7 @@
 
 # Xcode
 xcuserdata/
+*.xcodeproj/project.xcworkspace/
 *.xcscmblueprint
 *.xccheckout
 *.moved-aside
