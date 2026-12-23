@@ -7,11 +7,7 @@ on:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-15-intel, macos-26-intel, macos-15, macos-26, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -33,5 +29,5 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Luminol-ipa-${{ matrix.os }}
+          name: Luminol-ipa
           path: Luminol.ipa
