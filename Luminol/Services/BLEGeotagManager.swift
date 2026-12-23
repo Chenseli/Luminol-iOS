@@ -14,8 +14,8 @@ import UIKit
 ///    If CoreBluetooth's peripheral cache is ever cleared (e.g. after iPhone reboot), falls
 ///    back to a filtered Service UUID scan to recover automatically.
 /// 3. GPS is strictly gated on an active BLE connection: 0% GPS battery drain while camera is OFF.
-/// 4. Stationary keepalive + camera `NEED_FIX` notifications (with 5 s indoor fallback) prevent
-///    the 180 s EXIF expiry without spamming the radio while standing still.
+/// 4. Guaranteed <= 3 min heartbeat (Eco 120 s / Balanced 90 s / Track 60 s) + camera `NEED_FIX`
+///    notifications keep the BLE link alive and the camera's status arrow green even while stationary.
 final class BLEGeotagManager: NSObject, ObservableObject {
     static let shared = BLEGeotagManager()
 
@@ -34,6 +34,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     @Published private(set) var bluetoothState: CBManagerState = .unknown
     @Published private(set) var locationAuth: CLAuthorizationStatus = .notDetermined
     @Published private(set) var needsLocationSettings: Bool = false
+    @Published private(set) var isReducedAccuracy: Bool = false
     @Published private(set) var discoveredCameras: [DiscoveredCamera] = []
 
     @Published private(set) var savedCameraID: UUID?
@@ -69,10 +70,17 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                     self.armPendingReconnect()
                 } else {
                     self.stopFallbackScanIfNeeded()
+                    let hasSaved = (self.bleSavedCameraID != nil)
                     if let p = self.activePeripheral, p.state != .connected {
                         self.centralManager.cancelPeripheralConnection(p)
                         self.publishPeripheralState(p)
-                        DispatchQueue.main.async { self.phase = .unpaired }
+                        DispatchQueue.main.async { self.phase = hasSaved ? .disconnected : .unpaired }
+                    } else if self.activePeripheral == nil {
+                        DispatchQueue.main.async {
+                            if !self.phase.isConnected && self.phase != .scanning {
+                                self.phase = hasSaved ? .disconnected : .unpaired
+                            }
+                        }
                     }
                 }
             }
@@ -129,10 +137,11 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     private let locationService = LocationSyncService()
 
     private var activePeripheral: CBPeripheral?
-    private var discoveredPeripherals: [UUID: CBPeripheral] = [:]
+    private var discoveredPeripherals: [UUID: (peripheral: CBPeripheral, name: String)] = [:]
     private var gpsFixChar: CBCharacteristic?
     private var timeSyncChar: CBCharacteristic?
     private var camStatusChar: CBCharacteristic?
+    private var servicesReadyForPeripheralID: UUID?
 
     private var latestLocation: CLLocation?
     private var blePowerMode: SyncPowerMode = .eco
@@ -142,6 +151,9 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     private var bleSavedCameraName: String?
     private var isFallbackScanning: Bool = false
     private var isManualScanning: Bool = false
+    private var suppressAutoPushUntilMove: Bool = false
+    private var suppressRefLoc: CLLocation?
+    private var waitingForFixLogged: Bool = false
 
     private var lastSentLocation: CLLocation?
     private var lastSentDate: Date?
@@ -184,12 +196,14 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         locationService.applyMode(powerMode)
         locationAuth = locationService.authorizationStatus
         needsLocationSettings = locationService.needsManualSettingsUpgrade
+        isReducedAccuracy = locationService.isReducedAccuracy
 
         locationService.onAuthorizationChange = { [weak self] status in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.locationAuth = status
                 self.needsLocationSettings = self.locationService.needsManualSettingsUpgrade
+                self.isReducedAccuracy = self.locationService.isReducedAccuracy
                 if self.phase.isConnected && (status == .authorizedAlways || status == .authorizedWhenInUse) {
                     self.locationService.start()
                     self.gpsRunning = self.locationService.isRunning
@@ -251,7 +265,12 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         locationService.requestAlwaysPermission()
         DispatchQueue.main.async {
             self.needsLocationSettings = self.locationService.needsManualSettingsUpgrade
+            self.isReducedAccuracy = self.locationService.isReducedAccuracy
         }
+    }
+
+    func openLocationSettings() {
+        locationService.openAppSettings()
     }
 
     func startScan() {
@@ -261,12 +280,15 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                 self.appendLog("Scan skipped: BT state=\(Self.btStateLabel(self.centralManager.state))")
                 return
             }
+            let alreadyConnected = (self.activePeripheral?.state == .connected && self.gpsFixChar != nil)
             self.isManualScanning = true
             self.isFallbackScanning = false
             DispatchQueue.main.async {
                 self.isFallbackScanActive = false
                 self.discoveredCameras.removeAll()
-                self.phase = .scanning
+                if !alreadyConnected {
+                    self.phase = .scanning
+                }
             }
             self.discoveredPeripherals.removeAll()
             self.centralManager.scanForPeripherals(
@@ -281,12 +303,21 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         bleQueue.async { [weak self] in
             guard let self else { return }
             self.isManualScanning = false
-            if !self.isFallbackScanning {
+            if !self.isFallbackScanning && self.centralManager.state == .poweredOn {
                 self.centralManager.stopScan()
             }
+            let connectedReady = (self.activePeripheral?.state == .connected && self.gpsFixChar != nil)
+            let hasSaved = (self.bleSavedCameraID != nil)
+            let autoReconn = self.bleAutoReconnect
             DispatchQueue.main.async {
-                if self.phase == .scanning {
-                    self.phase = (self.savedCameraID != nil) ? .waitingForCamera : .unpaired
+                if connectedReady {
+                    self.phase = .connected
+                } else if self.phase == .scanning {
+                    if hasSaved {
+                        self.phase = autoReconn ? .waitingForCamera : .disconnected
+                    } else {
+                        self.phase = .unpaired
+                    }
                 }
             }
         }
@@ -297,14 +328,33 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             guard let self else { return }
             self.isManualScanning = false
             self.isFallbackScanning = false
-            self.centralManager.stopScan()
+            if self.centralManager.state == .poweredOn {
+                self.centralManager.stopScan()
+            }
             DispatchQueue.main.async { self.isFallbackScanActive = false }
-            guard let peripheral = self.discoveredPeripherals[cameraID]
+
+            let cachedEntry = self.discoveredPeripherals[cameraID]
+            guard let peripheral = cachedEntry?.peripheral
                     ?? self.centralManager.retrievePeripherals(withIdentifiers: [cameraID]).first else {
                 self.appendLog("Camera not found in CoreBluetooth cache")
                 return
             }
-            let name = peripheral.name ?? self.discoveredCameras.first(where: { $0.id == cameraID })?.name ?? "Luminol-S5"
+            // If switching away from an existing peripheral, cleanly disconnect it first.
+            if let old = self.activePeripheral, old.identifier != peripheral.identifier {
+                self.stopKeepaliveTimer()
+                self.needFixFallbackWork?.cancel()
+                self.needFixFallbackWork = nil
+                self.gpsFixChar = nil
+                self.timeSyncChar = nil
+                self.camStatusChar = nil
+                self.servicesReadyForPeripheralID = nil
+                self.latestLocation = nil
+                self.lastSentLocation = nil
+                self.lastSentDate = nil
+                self.updateCharFlags()
+                self.centralManager.cancelPeripheralConnection(old)
+            }
+            let name = cachedEntry?.name ?? peripheral.name ?? "Luminol-S5"
             self.persistCamera(id: peripheral.identifier, name: name)
             self.connectPeripheral(peripheral)
         }
@@ -318,7 +368,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                 self.centralManager.cancelPeripheralConnection(p)
                 self.activePeripheral = nil
             }
-            self.armPendingReconnect(allowFallbackScan: true)
+            self.armPendingReconnect(allowFallbackScan: true, forceManual: true)
         }
     }
 
@@ -327,7 +377,9 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             guard let self else { return }
             self.isManualScanning = false
             self.isFallbackScanning = false
-            self.centralManager.stopScan()
+            if self.centralManager.state == .poweredOn {
+                self.centralManager.stopScan()
+            }
             if let p = self.activePeripheral {
                 self.centralManager.cancelPeripheralConnection(p)
             }
@@ -335,8 +387,18 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             self.gpsFixChar = nil
             self.timeSyncChar = nil
             self.camStatusChar = nil
+            self.servicesReadyForPeripheralID = nil
+            self.latestLocation = nil
+            self.lastSentLocation = nil
+            self.lastSentDate = nil
+            self.lastClockSyncDate = nil
+            self.suppressAutoPushUntilMove = false
+            self.suppressRefLoc = nil
+            self.waitingForFixLogged = false
             self.bleSavedCameraID = nil
             self.bleSavedCameraName = nil
+            UserDefaults.standard.removeObject(forKey: Self.kSavedCameraID)
+            UserDefaults.standard.removeObject(forKey: Self.kSavedCameraName)
             self.stopKeepaliveTimer()
             self.needFixFallbackWork?.cancel()
             self.needFixFallbackWork = nil
@@ -346,13 +408,23 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                 self.savedCameraID = nil
                 self.savedCameraName = nil
                 self.cameraStatus = nil
+                self.lastLocation = nil
+                self.lastFixSentAt = nil
+                self.lastFixReason = "-"
+                self.lastClockSentAt = nil
+                self.lastStatusRxAt = nil
+                self.lastStatusCmd = "-"
+                self.lastRSSI = nil
+                self.connectedAt = nil
+                self.disconnectedAt = nil
+                self.lastDisconnectReason = "-"
+                self.totalFixesSent = 0
+                self.totalClocksSent = 0
                 self.isFallbackScanActive = false
                 self.isNotifySubscribed = false
                 self.gattCharsReady = "---"
                 self.peripheralStateLabel = "None"
                 self.phase = .unpaired
-                UserDefaults.standard.removeObject(forKey: Self.kSavedCameraID)
-                UserDefaults.standard.removeObject(forKey: Self.kSavedCameraName)
             }
             self.appendLog("Forgot saved camera")
         }
@@ -361,12 +433,12 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     func syncNow() {
         bleQueue.async { [weak self] in
             guard let self else { return }
+            self.suppressAutoPushUntilMove = false
+            self.suppressRefLoc = nil
             if let p = self.activePeripheral, p.state == .connected {
                 p.readRSSI()
             }
-            if self.bleAutoClockSync {
-                self.sendTimeSync(force: true)
-            }
+            self.sendTimeSync(force: true, bypassAutoGate: true)
             if let loc = self.latestLocation,
                abs(loc.timestamp.timeIntervalSinceNow) <= 60 {
                 self.sendGPSFix(loc, reason: "manual")
@@ -385,13 +457,27 @@ final class BLEGeotagManager: NSObject, ObservableObject {
     func clearCameraFix() {
         bleQueue.async { [weak self] in
             guard let self, let p = self.activePeripheral, let ch = self.gpsFixChar else { return }
+            self.suppressRefLoc = self.latestLocation
+            self.suppressAutoPushUntilMove = true
+            self.latestLocation = nil
+            self.lastSentLocation = nil
+            self.lastSentDate = nil
+            self.needFixFallbackWork?.cancel()
+            self.needFixFallbackWork = nil
+
             let pkt = GeotagProtocol.encodeGPSClear()
             let writeType: CBCharacteristicWriteType = ch.properties.contains(.writeWithoutResponse)
                 ? .withoutResponse : .withResponse
             p.writeValue(pkt, for: ch, type: writeType)
-            self.appendLog("TX clear-fix ('V') type=\(writeType == .withoutResponse ? "NR" : "RSP")")
-            if let stChar = self.camStatusChar {
-                p.readValue(for: stChar)
+            self.appendLog("TX clear-fix ('V') type=\(writeType == .withoutResponse ? "NR" : "RSP") (auto-push paused until movement/manual sync)")
+            // Camera uiTSK timer applies clear within 500 ms and sends GEO_CMD_INFO notify;
+            // schedule a delayed fallback read only if notifications aren't active.
+            if let stChar = self.camStatusChar, !stChar.isNotifying {
+                self.bleQueue.asyncAfter(deadline: .now() + 0.7) { [weak self, weak p] in
+                    guard let self, let p, p.identifier == self.activePeripheral?.identifier,
+                          p.state == .connected, let ch = self.camStatusChar else { return }
+                    p.readValue(for: ch)
+                }
             }
         }
     }
@@ -461,13 +547,22 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         appendLog("CB cache miss -> fallback service scan active (7C4E0001)")
     }
 
-    private func armPendingReconnect(allowFallbackScan: Bool = true) {
+    private func armPendingReconnect(allowFallbackScan: Bool = true, forceManual: Bool = false) {
         guard centralManager.state == .poweredOn else { return }
-        guard bleAutoReconnect, let savedID = bleSavedCameraID else {
+        guard let savedID = bleSavedCameraID else {
             stopFallbackScanIfNeeded()
             DispatchQueue.main.async {
                 if !self.phase.isConnected && self.phase != .scanning {
                     self.phase = .unpaired
+                }
+            }
+            return
+        }
+        guard bleAutoReconnect || forceManual else {
+            stopFallbackScanIfNeeded()
+            DispatchQueue.main.async {
+                if !self.phase.isConnected && self.phase != .scanning {
+                    self.phase = .disconnected
                 }
             }
             return
@@ -485,7 +580,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             activePeripheral = peripheral
             peripheral.delegate = self
             publishPeripheralState(peripheral)
-            DispatchQueue.main.async { self.phase = .waitingForCamera }
+            DispatchQueue.main.async { self.phase = forceManual ? .connecting : .waitingForCamera }
             // Pending zero-scan connect: bluetoothd waits indefinitely at ultra-low power
             // and wakes/relaunches the app in background the moment DC-S5 powers on.
             centralManager.connect(peripheral, options: nil)
@@ -512,12 +607,23 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         DispatchQueue.main.async { self.lastLocation = loc }
         bleQueue.async { [weak self] in
             guard let self else { return }
+            let mode = self.blePowerMode
+            if self.suppressAutoPushUntilMove {
+                if let ref = self.suppressRefLoc,
+                   loc.distance(from: ref) < max(mode.distanceFilterMeters, 15.0) {
+                    return
+                }
+                self.suppressAutoPushUntilMove = false
+                self.suppressRefLoc = nil
+                self.appendLog("Auto-push resumed after movement")
+            }
             self.latestLocation = loc
+            self.waitingForFixLogged = false
             guard let p = self.activePeripheral, p.state == .connected, self.gpsFixChar != nil else {
                 return
             }
             let now = Date()
-            let mode = self.blePowerMode
+            let maxKeepalive = min(mode.keepaliveInterval, 180.0)
 
             if let prevDate = self.lastSentDate, let prevLoc = self.lastSentLocation {
                 let dt = now.timeIntervalSince(prevDate)
@@ -528,7 +634,7 @@ final class BLEGeotagManager: NSObject, ObservableObject {
                 if dt < mode.minPushInterval && !improvedAcc {
                     return
                 }
-                if dist < mode.distanceFilterMeters && dt < mode.keepaliveInterval && !improvedAcc {
+                if dist < mode.distanceFilterMeters && dt < maxKeepalive && !improvedAcc {
                     return
                 }
             }
@@ -544,13 +650,14 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             return
         }
         // Use current timestamp for stationary keepalive / NEED_FIX fallback so the camera
-        // resets its 180 s stale timer while keeping the exact coordinate.
+        // records a fresh sync time and keeps the status arrow green while keeping the exact coordinate.
         let useNow = (reason == "keepalive" || reason == "need_fix" || reason == "need_fix_fallback")
         let fixTime = useNow ? Date() : loc.timestamp
+        let altMeters = (loc.verticalAccuracy >= 0) ? loc.altitude : 0.0
         guard let pkt = GeotagProtocol.encodeGPSFix(
             latitude: loc.coordinate.latitude,
             longitude: loc.coordinate.longitude,
-            altitudeMeters: loc.altitude,
+            altitudeMeters: altMeters,
             timestamp: fixTime
         ) else {
             appendLog("TX GPS encode failed (\(reason))")
@@ -571,17 +678,19 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         }
         let latStr = String(format: "%.4f", loc.coordinate.latitude)
         let lonStr = String(format: "%.4f", loc.coordinate.longitude)
-        appendLog("TX GPS (\(reason)): \(latStr), \(lonStr) alt=\(Int(loc.altitude.rounded()))m ±\(Int(loc.horizontalAccuracy))m")
+        let altStr = (loc.verticalAccuracy >= 0) ? "\(Int(loc.altitude.rounded()))m" : "--m"
+        appendLog("TX GPS (\(reason)): \(latStr), \(lonStr) alt=\(altStr) ±\(Int(loc.horizontalAccuracy))m")
     }
 
-    private func sendTimeSync(force: Bool) {
-        guard bleAutoClockSync else { return }
+    private func sendTimeSync(force: Bool, bypassAutoGate: Bool = false) {
+        guard bleAutoClockSync || bypassAutoGate else { return }
         guard let p = activePeripheral, p.state == .connected, let ch = timeSyncChar else { return }
         let now = Date()
         if !force, let last = lastClockSyncDate, now.timeIntervalSince(last) < 3600 {
             return
         }
-        guard let pkt = GeotagProtocol.encodeTimeSync(date: now, timeZone: .current) else { return }
+        let tz = TimeZone.autoupdatingCurrent
+        guard let pkt = GeotagProtocol.encodeTimeSync(date: now, timeZone: tz) else { return }
         let writeType: CBCharacteristicWriteType = ch.properties.contains(.write)
             ? .withResponse : .withoutResponse
         p.writeValue(pkt, for: ch, type: writeType)
@@ -590,30 +699,37 @@ final class BLEGeotagManager: NSObject, ObservableObject {
             self.lastClockSentAt = now
             self.totalClocksSent += 1
         }
-        let tzHours = Double(TimeZone.current.secondsFromGMT(for: now)) / 3600.0
-        appendLog(String(format: "TX Time: UTC%+.1f DST=%d", tzHours, TimeZone.current.isDaylightSavingTime(for: now) ? 1 : 0))
+        let tzHours = Double(tz.secondsFromGMT(for: now)) / 3600.0
+        appendLog(String(format: "TX Time: UTC%+.1f DST=%d", tzHours, tz.isDaylightSavingTime(for: now) ? 1 : 0))
     }
 
     private func startKeepaliveTimer() {
         stopKeepaliveTimer()
         let timer = DispatchSource.makeTimerSource(queue: bleQueue)
-        timer.schedule(deadline: .now() + 30, repeating: 30, leeway: .seconds(5))
+        timer.schedule(deadline: .now() + 15, repeating: 15, leeway: .seconds(3))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             guard let p = self.activePeripheral, p.state == .connected, self.gpsFixChar != nil else {
                 return
             }
             let now = Date()
-            if let last = self.lastSentDate, now.timeIntervalSince(last) < self.blePowerMode.keepaliveInterval {
+            if self.bleAutoClockSync, let lastClk = self.lastClockSyncDate, now.timeIntervalSince(lastClk) >= 4 * 3600 {
+                self.sendTimeSync(force: true)
+            }
+            if self.suppressAutoPushUntilMove {
+                return
+            }
+            // Guarantee at least one coordinate heartbeat every <= 3 minutes (180 s)
+            // regardless of whether coordinates or loc.timestamp changed.
+            let maxKeepalive = min(self.blePowerMode.keepaliveInterval, 180.0)
+            if let last = self.lastSentDate, now.timeIntervalSince(last) < maxKeepalive {
                 return
             }
             if let loc = self.latestLocation {
                 self.sendGPSFix(loc, reason: "keepalive")
-            } else {
+            } else if !self.waitingForFixLogged {
+                self.waitingForFixLogged = true
                 self.appendLog("Keepalive tick: waiting for first valid GPS fix")
-            }
-            if self.bleAutoClockSync, let lastClk = self.lastClockSyncDate, now.timeIntervalSince(lastClk) >= 4 * 3600 {
-                self.sendTimeSync(force: true)
             }
         }
         timer.resume()
@@ -625,15 +741,81 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         keepaliveTimer = nil
     }
 
-    private func onServicesReady() {
-        if let p = activePeripheral {
-            let mtuLen = p.maximumWriteValueLength(for: .withoutResponse)
-            p.readRSSI()
-            DispatchQueue.main.async {
-                self.maxWriteNoRespLen = mtuLen
+    private func bindOrDiscoverServices(for peripheral: CBPeripheral) {
+        if let svc = peripheral.services?.first(where: { $0.uuid == GeotagProtocol.serviceUUID }),
+           let chars = svc.characteristics, !chars.isEmpty {
+            var foundGps: CBCharacteristic?
+            var foundClk: CBCharacteristic?
+            var foundStat: CBCharacteristic?
+            for ch in chars {
+                switch ch.uuid {
+                case GeotagProtocol.gpsFixCharUUID:    foundGps = ch
+                case GeotagProtocol.timeSyncCharUUID:  foundClk = ch
+                case GeotagProtocol.camStatusCharUUID: foundStat = ch
+                default: break
+                }
+            }
+            if foundGps != nil && foundClk != nil {
+                gpsFixChar = foundGps
+                timeSyncChar = foundClk
+                camStatusChar = foundStat
+                if let st = foundStat {
+                    if st.properties.contains(.notify) && !st.isNotifying {
+                        peripheral.setNotifyValue(true, for: st)
+                    } else if st.isNotifying {
+                        DispatchQueue.main.async { self.isNotifySubscribed = true }
+                    }
+                    if st.properties.contains(.read) {
+                        peripheral.readValue(for: st)
+                    }
+                }
+                updateCharFlags()
+                appendLog("Restored cached GATT chars -> skipping full discovery")
+                onServicesReady()
+                return
             }
         }
+        DispatchQueue.main.async { self.phase = .discovering }
+        appendLog("Discovering GATT service 7C4E0001...")
+        peripheral.discoverServices([GeotagProtocol.serviceUUID])
+    }
+
+    private func handleBluetoothDown(phase newPhase: ConnectionPhase) {
+        stopKeepaliveTimer()
+        stopFallbackScanIfNeeded()
+        isManualScanning = false
+        needFixFallbackWork?.cancel()
+        needFixFallbackWork = nil
+        activePeripheral = nil
+        gpsFixChar = nil
+        timeSyncChar = nil
+        camStatusChar = nil
+        servicesReadyForPeripheralID = nil
+        latestLocation = nil
+        lastSentLocation = nil
+        lastSentDate = nil
+        waitingForFixLogged = false
+        updateCharFlags()
         DispatchQueue.main.async {
+            self.locationService.stop()
+            self.gpsRunning = false
+            self.cameraStatus = nil
+            self.isNotifySubscribed = false
+            self.isFallbackScanActive = false
+            self.peripheralStateLabel = "None"
+            self.phase = newPhase
+        }
+    }
+
+    private func onServicesReady() {
+        guard let p = activePeripheral, p.state == .connected else { return }
+        guard servicesReadyForPeripheralID != p.identifier else { return }
+        servicesReadyForPeripheralID = p.identifier
+
+        let mtuLen = p.maximumWriteValueLength(for: .withoutResponse)
+        p.readRSSI()
+        DispatchQueue.main.async {
+            self.maxWriteNoRespLen = mtuLen
             self.phase = .connected
             self.connectedAt = Date()
             self.locationService.start()
@@ -644,9 +826,9 @@ final class BLEGeotagManager: NSObject, ObservableObject {
         // 1. Immediately sync RTC/Timezone on connect (once per connection).
         sendTimeSync(force: true)
 
-        // 2. If iPhone already has a fresh cached fix (< 60 s), send immediately so the first
-        //    shot right after camera boot gets tagged without waiting for GPS cold lock.
-        if let cached = latestLocation,
+        // 2. If iPhone already has a fresh cached fix (< 60 s) from this session, send immediately.
+        if !suppressAutoPushUntilMove,
+           let cached = latestLocation,
            abs(cached.timestamp.timeIntervalSinceNow) <= 60 {
             sendGPSFix(cached, reason: "cached")
         }
@@ -700,22 +882,32 @@ final class BLEGeotagManager: NSObject, ObservableObject {
 extension BLEGeotagManager: CBCentralManagerDelegate {
     func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
         DispatchQueue.main.async { self.restoreCount += 1 }
+        if let scanSvcs = dict[CBCentralManagerRestoredStateScanServicesKey] as? [CBUUID],
+           scanSvcs.contains(GeotagProtocol.serviceUUID) {
+            isFallbackScanning = true
+            DispatchQueue.main.async { self.isFallbackScanActive = true }
+            appendLog("BG restore: active fallback scan restored")
+        }
         if let peripherals = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral],
-           let first = peripherals.first {
-            activePeripheral = first
-            first.delegate = self
-            publishPeripheralState(first)
-            // Do NOT call discoverServices() here while central.state != .poweredOn;
-            // centralManagerDidUpdateState(.poweredOn) will safely run discovery/reconnect.
-            let stStr: String
-            switch first.state {
-            case .connected:     stStr = "connected"
-            case .connecting:    stStr = "connecting"
-            case .disconnected:  stStr = "disconnected"
-            case .disconnecting: stStr = "disconnecting"
-            @unknown default:    stStr = "unknown"
+           !peripherals.isEmpty {
+            let matched = bleSavedCameraID.flatMap { id in peripherals.first(where: { $0.identifier == id }) }
+                ?? (bleSavedCameraID == nil ? peripherals.first : nil)
+            if let target = matched {
+                activePeripheral = target
+                target.delegate = self
+                publishPeripheralState(target)
+                let stStr: String
+                switch target.state {
+                case .connected:     stStr = "connected"
+                case .connecting:    stStr = "connecting"
+                case .disconnected:  stStr = "disconnected"
+                case .disconnecting: stStr = "disconnecting"
+                @unknown default:    stStr = "unknown"
+                }
+                appendLog("BG restore: \(target.name ?? target.identifier.uuidString) state=\(stStr) svcs=\(target.services?.count ?? 0)")
+            } else {
+                appendLog("BG restore: \(peripherals.count) unrelated peripheral(s) ignored")
             }
-            appendLog("BG restore: \(first.name ?? first.identifier.uuidString) state=\(stStr) svcs=\(first.services?.count ?? 0)")
         } else {
             appendLog("BG restore: 0 peripherals in state dict")
         }
@@ -730,29 +922,18 @@ extension BLEGeotagManager: CBCentralManagerDelegate {
         case .poweredOn:
             if let p = activePeripheral, p.state == .connected {
                 publishPeripheralState(p)
-                DispatchQueue.main.async { self.phase = .discovering }
-                appendLog("Restored connected peripheral -> discovering GATT")
-                p.discoverServices([GeotagProtocol.serviceUUID])
+                bindOrDiscoverServices(for: p)
             } else {
                 armPendingReconnect()
             }
         case .poweredOff:
-            stopKeepaliveTimer()
-            stopFallbackScanIfNeeded()
-            DispatchQueue.main.async {
-                self.locationService.stop()
-                self.gpsRunning = false
-                self.isNotifySubscribed = false
-                self.phase = .bluetoothUnavailable("Bluetooth is Off")
-            }
+            handleBluetoothDown(phase: .bluetoothUnavailable("Bluetooth is Off"))
+        case .resetting:
+            handleBluetoothDown(phase: .bluetoothUnavailable("Bluetooth Resetting"))
         case .unauthorized:
-            DispatchQueue.main.async {
-                self.phase = .bluetoothUnavailable("Bluetooth Permission Denied")
-            }
+            handleBluetoothDown(phase: .bluetoothUnavailable("Bluetooth Permission Denied"))
         case .unsupported:
-            DispatchQueue.main.async {
-                self.phase = .bluetoothUnavailable("BLE Unsupported")
-            }
+            handleBluetoothDown(phase: .bluetoothUnavailable("BLE Unsupported"))
         default:
             break
         }
@@ -767,12 +948,12 @@ extension BLEGeotagManager: CBCentralManagerDelegate {
         let localName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
             ?? peripheral.name
             ?? "Luminol-S5"
-        discoveredPeripherals[peripheral.identifier] = peripheral
+        discoveredPeripherals[peripheral.identifier] = (peripheral, localName)
 
-        // Auto-recover saved camera when fallback scan finds it
+        // Auto-recover saved camera when fallback scan finds it (never match generic placeholder)
         if isFallbackScanning && bleAutoReconnect {
             let idMatch = (bleSavedCameraID == peripheral.identifier)
-            let nameMatch = (bleSavedCameraName != nil && localName == bleSavedCameraName)
+            let nameMatch = (bleSavedCameraName != nil && bleSavedCameraName != "Luminol-S5" && localName == bleSavedCameraName)
             if idMatch || nameMatch {
                 appendLog("Fallback scan matched \(localName) (RSSI \(RSSI.intValue) dBm) -> connecting")
                 persistCamera(id: peripheral.identifier, name: localName)
@@ -805,9 +986,14 @@ extension BLEGeotagManager: CBCentralManagerDelegate {
         gpsFixChar = nil
         timeSyncChar = nil
         camStatusChar = nil
+        servicesReadyForPeripheralID = nil
         updateCharFlags()
         lastSentDate = nil
+        lastSentLocation = nil
         lastClockSyncDate = nil
+        waitingForFixLogged = false
+        suppressAutoPushUntilMove = false
+        suppressRefLoc = nil
         needFixFallbackWork?.cancel()
         needFixFallbackWork = nil
         if let name = peripheral.name, !name.isEmpty {
@@ -816,13 +1002,13 @@ extension BLEGeotagManager: CBCentralManagerDelegate {
         DispatchQueue.main.async {
             self.reconnectCount += 1
             self.isNotifySubscribed = false
-            self.phase = .discovering
         }
-        appendLog("Connected to \(peripheral.name ?? "Luminol-S5") -> discovering GATT...")
-        peripheral.discoverServices([GeotagProtocol.serviceUUID])
+        appendLog("Connected to \(peripheral.name ?? "Luminol-S5") -> binding/discovering GATT...")
+        bindOrDiscoverServices(for: peripheral)
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        guard activePeripheral == nil || peripheral.identifier == activePeripheral?.identifier else { return }
         publishPeripheralState(peripheral)
         let errStr = error?.localizedDescription ?? "unknown"
         appendLog("Connect failed: \(errStr)")
@@ -831,15 +1017,24 @@ extension BLEGeotagManager: CBCentralManagerDelegate {
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        guard peripheral.identifier == activePeripheral?.identifier else { return }
         publishPeripheralState(peripheral)
         gpsFixChar = nil
         timeSyncChar = nil
         camStatusChar = nil
+        servicesReadyForPeripheralID = nil
+        latestLocation = nil
+        lastSentLocation = nil
+        lastSentDate = nil
+        waitingForFixLogged = false
+        suppressAutoPushUntilMove = false
+        suppressRefLoc = nil
         updateCharFlags()
         stopKeepaliveTimer()
         needFixFallbackWork?.cancel()
         needFixFallbackWork = nil
         let shouldReconn = bleAutoReconnect
+        let hasSaved = (bleSavedCameraID != nil)
         let errDesc: String
         if let err = error as NSError? {
             errDesc = "\(err.domain)#\(err.code): \(err.localizedDescription)"
@@ -854,7 +1049,7 @@ extension BLEGeotagManager: CBCentralManagerDelegate {
             self.isNotifySubscribed = false
             self.disconnectedAt = Date()
             self.lastDisconnectReason = errDesc
-            self.phase = shouldReconn ? .waitingForCamera : .unpaired
+            self.phase = hasSaved ? (shouldReconn ? .waitingForCamera : .disconnected) : .unpaired
         }
         appendLog("Disconnected (\(errDesc)) -> GPS stopped")
         armPendingReconnect()
@@ -865,18 +1060,23 @@ extension BLEGeotagManager: CBCentralManagerDelegate {
 
 extension BLEGeotagManager: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
-        guard error == nil else { return }
+        guard peripheral.identifier == activePeripheral?.identifier, error == nil else { return }
         let val = RSSI.intValue
         DispatchQueue.main.async { self.lastRSSI = val }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard peripheral.identifier == activePeripheral?.identifier else { return }
         if let error {
-            appendLog("Service discovery error: \(error.localizedDescription)")
+            appendLog("Service discovery error: \(error.localizedDescription) -> reconnecting")
+            centralManager.cancelPeripheralConnection(peripheral)
+            armPendingReconnect()
             return
         }
         guard let svc = peripheral.services?.first(where: { $0.uuid == GeotagProtocol.serviceUUID }) else {
-            appendLog("Luminol Geotag service 7C4E0001 NOT found (count=\(peripheral.services?.count ?? 0))")
+            appendLog("Luminol Geotag service 7C4E0001 NOT found (count=\(peripheral.services?.count ?? 0)) -> disconnecting")
+            centralManager.cancelPeripheralConnection(peripheral)
+            armPendingReconnect()
             return
         }
         appendLog("Service 7C4E0001 found -> discovering 3 chars")
@@ -887,8 +1087,11 @@ extension BLEGeotagManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard peripheral.identifier == activePeripheral?.identifier else { return }
         if let error {
-            appendLog("Char discovery error: \(error.localizedDescription)")
+            appendLog("Char discovery error: \(error.localizedDescription) -> reconnecting")
+            centralManager.cancelPeripheralConnection(peripheral)
+            armPendingReconnect()
             return
         }
         for ch in service.characteristics ?? [] {
@@ -913,10 +1116,15 @@ extension BLEGeotagManager: CBPeripheralDelegate {
         appendLog("Chars ready: GPS=\(gpsFixChar != nil) CLK=\(timeSyncChar != nil) STAT=\(camStatusChar != nil)")
         if gpsFixChar != nil && timeSyncChar != nil {
             onServicesReady()
+        } else {
+            appendLog("Missing required GATT chars -> disconnecting to retry")
+            centralManager.cancelPeripheralConnection(peripheral)
+            armPendingReconnect()
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral.identifier == activePeripheral?.identifier else { return }
         if let error {
             appendLog("Notify subscribe error: \(error.localizedDescription)")
             return
@@ -929,12 +1137,14 @@ extension BLEGeotagManager: CBPeripheralDelegate {
     }
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral.identifier == activePeripheral?.identifier else { return }
         if let error {
             appendLog("Write error (\(characteristic.uuid.uuidString.prefix(8))): \(error.localizedDescription)")
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard peripheral.identifier == activePeripheral?.identifier else { return }
         if let error {
             appendLog("Status RX error: \(error.localizedDescription)")
             return
@@ -965,16 +1175,18 @@ extension BLEGeotagManager: CBPeripheralDelegate {
         // Handle camera demand-pull notifications (works even when app was suspended in background!)
         switch status.command {
         case .needFix:
+            guard !suppressAutoPushUntilMove else { return }
             if let loc = latestLocation,
                abs(loc.timestamp.timeIntervalSinceNow) <= 30 {
                 sendGPSFix(loc, reason: "need_fix")
             } else {
                 DispatchQueue.main.async { self.locationService.requestImmediateFix() }
                 // Indoor / stationary safety net: if no new GPS sample arrives within 5 s,
-                // resend last known coordinate with fresh timestamp so camera EXIF doesn't expire.
+                // resend this session's last known coordinate with fresh timestamp.
                 needFixFallbackWork?.cancel()
                 let fallback = DispatchWorkItem { [weak self] in
                     guard let self else { return }
+                    guard !self.suppressAutoPushUntilMove else { return }
                     guard let p = self.activePeripheral, p.state == .connected else { return }
                     if let last = self.lastSentDate, Date().timeIntervalSince(last) < 10 {
                         return // Fresh fix already sent during the 5 s window

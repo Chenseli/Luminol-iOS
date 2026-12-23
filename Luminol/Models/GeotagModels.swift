@@ -65,7 +65,7 @@ enum SyncPowerMode: String, CaseIterable, Identifiable {
         }
     }
 
-    /// Stationary heartbeat interval to prevent the camera's 180 s stale expiry.
+    /// Guaranteed heartbeat interval (<= 180 s / 3 min) to keep the BLE link & camera status arrow fresh.
     var keepaliveInterval: TimeInterval {
         switch self {
         case .eco:      return 120
@@ -78,6 +78,7 @@ enum SyncPowerMode: String, CaseIterable, Identifiable {
 enum ConnectionPhase: Equatable {
     case bluetoothUnavailable(String)
     case unpaired
+    case disconnected
     case scanning
     case waitingForCamera
     case connecting
@@ -88,6 +89,7 @@ enum ConnectionPhase: Equatable {
         switch self {
         case .bluetoothUnavailable(let reason): return reason
         case .unpaired:         return "Not Paired"
+        case .disconnected:     return "Disconnected"
         case .scanning:         return "Scanning..."
         case .waitingForCamera: return "Waiting for Camera"
         case .connecting:       return "Connecting..."
@@ -101,11 +103,13 @@ enum ConnectionPhase: Equatable {
         case .bluetoothUnavailable(let reason):
             switch reason {
             case "Bluetooth is Off":           return lang.t("Bluetooth is Off", "蓝牙已关闭")
+            case "Bluetooth Resetting":        return lang.t("Bluetooth Resetting", "蓝牙重置中")
             case "Bluetooth Permission Denied":return lang.t("Bluetooth Permission Denied", "未授予蓝牙权限")
             case "BLE Unsupported":            return lang.t("BLE Unsupported", "设备不支持低功耗蓝牙")
             default:                           return reason
             }
         case .unpaired:         return lang.t("Not Paired", "未配对")
+        case .disconnected:     return lang.t("Disconnected", "未连接")
         case .scanning:         return lang.t("Scanning...", "正在扫描...")
         case .waitingForCamera: return lang.t("Waiting for Camera", "等待相机开机")
         case .connecting:       return lang.t("Connecting...", "正在连接...")

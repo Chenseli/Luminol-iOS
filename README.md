@@ -10,8 +10,9 @@ Synchronizes GPS coordinates and camera clock/timezone over **Bluetooth Low Ener
 
 - **Zero GPS drain while camera is off**: iPhone `CLLocationManager` is completely stopped whenever the camera disconnects or powers off.
 - **Background auto-reconnect with screen locked**: Uses `CBCentralManager` State Preservation & Restoration (`CBCentralManagerOptionRestoreIdentifierKey`) and zero-scan pending `connect(peripheral)` against the DC-S5's fixed Public BD_ADDR.
-- **Adaptive low-power sync**: Three presets (`Eco` 25 m / ≥10 s, `Balanced` 10 m / ≥5 s, `High Freq` 5 m / ≥3 s) + stationary keepalive + camera `NEED_FIX` background wake notifications before the 180 s EXIF expiry window.
-- **Low-power BLE link**: Works with `geotag.s5p` L2CAP Connection Parameter Update (`400–500 ms`, Slave Latency `4` ≈ 2.0–2.5 s idle radio wake) and keeps camera Wi-Fi completely off.
+- **Adaptive low-power sync & ≤3-min heartbeat**: Three presets (`Eco` 25 m / ≥10 s / 120 s heartbeat, `Balanced` 10 m / ≥5 s / 90 s heartbeat, `High Freq` 5 m / ≥3 s / 60 s heartbeat) send a coordinate heartbeat at least every 3 minutes while connected (keeping the BLE link alive and the camera's status arrow green), while the camera retains the latest valid EXIF fix since boot until a newer location arrives, explicit clear, or power-off.
+- **Low-power BLE link**: Works with `geotag.s5p` L2CAP Connection Parameter Update (`300–400 ms`, Slave Latency `3`, Apple Accessory Design Guidelines compliant) and keeps camera Wi-Fi completely off.
+- **Clean two-tab UI + Debug Mode**: **Sync** tab (camera status, last GPS/clock sync time, coordinates, EXIF state, quick actions, and power/auto-sync toggles) and **Settings** tab (saved camera, location permissions, EN/ZH language picker, and an optional **Debug Mode** switch for full BLE/GATT/GPS diagnostics and copyable millisecond logs).
 
 ---
 
@@ -23,8 +24,8 @@ Synchronizes GPS coordinates and camera clock/timezone over **Bluetooth Low Ener
 4. Build & run on a physical iPhone (BLE & GPS require real hardware).
 5. Grant **Bluetooth** and **Location → Always** permissions (required so iOS can start GPS when the camera wakes the app while locked).
 6. On your DC-S5 (running `S5___V29_DEVKIT_NET.bin` + `geotag.s5p`, stock camera Bluetooth **OFF**):
-   - Open **Luminol → BLE Geotag (蓝牙定位) → BLE Geotag ON**.
-   - In the iOS app, tap **Pair** and select `Luminol-S5-XXXX`.
+   - Open **Luminol → GPS Sync (GPS同步) → GPS Sync ON**.
+   - In the iOS app, tap **Pair** and select `Luminol-S5-XXXX` (pair inside the app — custom BLE GATT peripherals do not appear in iOS Settings → Bluetooth).
    - Leave the app suspended in the background (do not force-swipe it away) so iOS automatically reconnects every time the camera powers on.
 
 ---

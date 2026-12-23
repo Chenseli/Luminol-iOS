@@ -55,7 +55,10 @@ enum GeotagProtocol {
         let lon1e7 = Int32(clamping: Int64((longitude * 1e7).rounded()))
         guard !(lat1e7 == 0 && lon1e7 == 0) else { return nil }
 
-        let unixSec = Int64(floor(timestamp.timeIntervalSince1970))
+        let unixDouble = timestamp.timeIntervalSince1970
+        guard unixDouble.isFinite else { return nil }
+        let clampedUnix = min(Double(Int64.max / 2), max(0.0, floor(unixDouble)))
+        let unixSec = Int64(clampedUnix)
         let delta = max(Int64(0), unixSec - gpsEpochUnixOffset)
         let epochSec = UInt32(min(Int64(gpsEpochMax), delta))
 
@@ -114,13 +117,14 @@ enum GeotagProtocol {
     /// Decode an 8-byte LE `CAM_STATUS` characteristic value.
     static func decodeCameraStatus(_ data: Data) -> CameraStatus? {
         guard data.count >= 8 else { return nil }
-        let proto = data[0]
-        let flags = StatusFlags(rawValue: data[1])
-        let cmd = CameraCommand(rawValue: data[2]) ?? .info
-        let ageDiv2 = data[3]
+        let base = data.startIndex
+        let proto = data[base]
+        let flags = StatusFlags(rawValue: data[base + 1])
+        let cmd = CameraCommand(rawValue: data[base + 2]) ?? .info
+        let ageDiv2 = data[base + 3]
         let ageSec: Int? = (ageDiv2 == 0xFF) ? nil : Int(ageDiv2) * 2
-        let gpsCnt = UInt16(data[4]) | (UInt16(data[5]) << 8)
-        let clkCnt = UInt16(data[6]) | (UInt16(data[7]) << 8)
+        let gpsCnt = UInt16(data[base + 4]) | (UInt16(data[base + 5]) << 8)
+        let clkCnt = UInt16(data[base + 6]) | (UInt16(data[base + 7]) << 8)
         return CameraStatus(
             protoVersion: proto,
             flags: flags,

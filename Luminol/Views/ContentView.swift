@@ -29,6 +29,7 @@ private struct SyncTabView: View {
     @EnvironmentObject private var manager: BLEGeotagManager
     @State private var showScanner = false
     @State private var copiedBanner = false
+    @State private var copyResetWork: DispatchWorkItem?
 
     private var lang: AppLanguage { manager.appLanguage }
 
@@ -51,6 +52,8 @@ private struct SyncTabView: View {
 
                 if manager.locationAuth != .authorizedAlways {
                     permissionBannerSection
+                } else if manager.isReducedAccuracy {
+                    preciseLocationBannerSection
                 }
 
                 syncSummarySection
@@ -185,6 +188,33 @@ private struct SyncTabView: View {
         }
     }
 
+    private var preciseLocationBannerSection: some View {
+        Section {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "scope")
+                    .foregroundStyle(.orange)
+                    .font(.title3)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(lang.t("Enable Precise Location", "开启「精确位置」"))
+                        .font(.subheadline.weight(.semibold))
+                    Text(lang.t(
+                        "Approximate location (~3 km) is filtered out to protect EXIF accuracy. Turn on Precise Location in iOS Settings.",
+                        "关闭精确位置时系统仅提供公里级粗定位，会被自动过滤。请在系统设置中开启「精确位置」。"
+                    ))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button(lang.t("Open iOS Settings", "前往系统设置")) {
+                        manager.openLocationSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .padding(.top, 4)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
     private var syncSummarySection: some View {
         Section(lang.t("Sync Status", "同步状态")) {
             LabeledContent(lang.t("Last GPS Sync", "上次定位同步")) {
@@ -230,7 +260,8 @@ private struct SyncTabView: View {
                         .font(.system(.subheadline, design: .monospaced))
                 }
                 LabeledContent(lang.t("Altitude / Accuracy", "海拔 / 精度")) {
-                    Text("\(Int(loc.altitude.rounded())) m  (±\(Int(loc.horizontalAccuracy.rounded())) m)")
+                    let altText = (loc.verticalAccuracy >= 0) ? "\(Int(loc.altitude.rounded())) m" : "-- m"
+                    Text("\(altText)  (±\(Int(loc.horizontalAccuracy.rounded())) m)")
                         .font(.system(.subheadline, design: .monospaced))
                 }
             } else {
@@ -355,7 +386,7 @@ private struct SyncTabView: View {
             }
             if let connAt = manager.connectedAt, manager.phase.isConnected {
                 LabeledContent(lang.t("Connected Since", "本次建连时间")) {
-                    HStack(spacing: 4) {
+                    VStack(alignment: .trailing, spacing: 2) {
                         Text(Self.timeFmt.string(from: connAt))
                             .font(.system(.caption, design: .monospaced))
                         Text(connAt, style: .relative)
@@ -403,9 +434,10 @@ private struct SyncTabView: View {
                 Button {
                     UIPasteboard.general.string = manager.exportLogsText()
                     copiedBanner = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        copiedBanner = false
-                    }
+                    copyResetWork?.cancel()
+                    let work = DispatchWorkItem { copiedBanner = false }
+                    copyResetWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
                 } label: {
                     Label(
                         copiedBanner ? lang.t("Copied!", "已复制！") : lang.t("Copy Debug Dump", "复制完整调试日志"),
@@ -456,7 +488,8 @@ private struct SyncTabView: View {
         case .connected:            return .green
         case .waitingForCamera, .connecting, .discovering, .scanning:
             return .orange
-        case .unpaired:             return .gray
+        case .unpaired, .disconnected:
+            return .gray
         case .bluetoothUnavailable: return .red
         }
     }
@@ -467,7 +500,8 @@ private struct SyncTabView: View {
         case .waitingForCamera:     return "antenna.radiowaves.left.and.right"
         case .connecting, .discovering, .scanning:
             return "dot.radiowaves.left.and.right"
-        case .unpaired:             return "camera"
+        case .unpaired, .disconnected:
+            return "camera"
         case .bluetoothUnavailable: return "exclamationmark.triangle.fill"
         }
     }
@@ -494,6 +528,7 @@ private struct SettingsTabView: View {
     @EnvironmentObject private var manager: BLEGeotagManager
     @State private var showForgetConfirm = false
     @State private var copiedBanner = false
+    @State private var copyResetWork: DispatchWorkItem?
 
     private var lang: AppLanguage { manager.appLanguage }
 
@@ -578,9 +613,10 @@ private struct SettingsTabView: View {
                 Button {
                     UIPasteboard.general.string = manager.exportLogsText()
                     copiedBanner = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                        copiedBanner = false
-                    }
+                    copyResetWork?.cancel()
+                    let work = DispatchWorkItem { copiedBanner = false }
+                    copyResetWork = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
                 } label: {
                     Label(
                         copiedBanner ? lang.t("Copied Debug Dump!", "已复制调试日志！") : lang.t("Copy Debug Dump", "复制完整调试日志"),
@@ -599,8 +635,9 @@ private struct SettingsTabView: View {
     }
 
     private var aboutSection: some View {
-        Section(lang.t("About", "关于")) {
-            LabeledContent(lang.t("Version", "版本"), value: "1.0")
+        let appVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        return Section(lang.t("About", "关于")) {
+            LabeledContent(lang.t("Version", "版本"), value: appVer)
             LabeledContent(lang.t("Protocol", "协议"), value: "BLE GATT v1 · DC-S5")
         }
     }
@@ -618,15 +655,31 @@ private struct CameraScannerSheet: View {
         NavigationStack {
             List {
                 Section {
-                    if manager.discoveredCameras.isEmpty {
+                    if manager.bluetoothState != .poweredOn {
+                        HStack(spacing: 12) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(manager.phase.label(in: lang))
+                                    .font(.subheadline.weight(.medium))
+                                Text(lang.t(
+                                    "Turn on Bluetooth and grant Bluetooth permission in iOS Settings.",
+                                    "请打开蓝牙并在系统设置中授予蓝牙权限。"
+                                ))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.vertical, 6)
+                    } else if manager.discoveredCameras.isEmpty {
                         HStack(spacing: 12) {
                             ProgressView()
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(lang.t("Searching for Luminol-S5...", "正在搜索 Luminol-S5..."))
                                     .font(.subheadline)
                                 Text(lang.t(
-                                    "Enable Luminol → BLE Geotag on your DC-S5.",
-                                    "请在 DC-S5 的 Luminol 菜单中开启「蓝牙定位」。"
+                                    "Enable Luminol → GPS Sync on your DC-S5.",
+                                    "请在 DC-S5 的 Luminol 菜单中开启「GPS同步」。"
                                 ))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -665,7 +718,6 @@ private struct CameraScannerSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(lang.t("Close", "关闭")) {
-                        manager.stopScan()
                         isPresented = false
                     }
                 }

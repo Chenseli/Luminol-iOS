@@ -6,7 +6,7 @@ import UIKit
 ///   - Completely STOPPED (0% GPS drain) while camera is disconnected / powered off.
 ///   - Started automatically on BLE connect (including iOS background restore wakes).
 ///   - Filters noisy/stale fixes, throttles movement pushes, and avoids redundant writes
-///     while stationary (camera retains its EXIF GPS buffer; keepalive refreshes it before 180 s).
+///     while stationary (keepalive sends a coordinate heartbeat at least every 3 min).
 final class LocationSyncService: NSObject, CLLocationManagerDelegate {
     private static let kAlwaysPrompted = "luminol.geo.alwaysPrompted"
 
@@ -33,11 +33,19 @@ final class LocationSyncService: NSObject, CLLocationManagerDelegate {
         manager.activityType = .other
         manager.pausesLocationUpdatesAutomatically = false
         manager.showsBackgroundLocationIndicator = true
+        let st = manager.authorizationStatus
+        if st == .authorizedAlways || st == .authorizedWhenInUse {
+            manager.allowsBackgroundLocationUpdates = true
+        }
         applyMode(.eco)
     }
 
     var authorizationStatus: CLAuthorizationStatus {
         manager.authorizationStatus
+    }
+
+    var isReducedAccuracy: Bool {
+        manager.accuracyAuthorization == .reducedAccuracy
     }
 
     /// True when iOS will no longer present an in-app authorization prompt and the user
@@ -84,6 +92,8 @@ final class LocationSyncService: NSObject, CLLocationManagerDelegate {
     }
 
     func applyMode(_ mode: SyncPowerMode) {
+        filterBoostWorkItem?.cancel()
+        filterBoostWorkItem = nil
         currentMode = mode
         manager.desiredAccuracy = mode.desiredAccuracy
         manager.distanceFilter = mode.distanceFilterMeters
@@ -112,25 +122,26 @@ final class LocationSyncService: NSObject, CLLocationManagerDelegate {
         onDebugLog?("GPS stopped (0% drain)")
     }
 
-    /// Trigger a fresh fix without conflicting with an already-running `startUpdatingLocation()`.
-    /// Calling `CLLocationManager.requestLocation()` while continuous updates are active is
-    /// discouraged/ignored by CoreLocation; instead we temporarily drop `distanceFilter` to
-    /// `kCLDistanceFilterNone` and bounce continuous updates to nudge an immediate sample.
+    /// Trigger a fresh fix without tearing down an active background location assertion.
+    /// Never calls stopUpdatingLocation()/startUpdatingLocation() while running (which can
+    /// drop background location privileges on iOS when invoked from a locked-screen BLE wake);
+    /// instead temporarily lowers distanceFilter & boosts accuracy for 10 s.
     func requestImmediateFix() {
         let st = manager.authorizationStatus
         guard st == .authorizedAlways || st == .authorizedWhenInUse else {
             onDebugLog?("GPS nudge skipped: auth=\(Self.authLabel(st))")
             return
         }
+        manager.allowsBackgroundLocationUpdates = true
         if isRunning {
             filterBoostWorkItem?.cancel()
             manager.distanceFilter = kCLDistanceFilterNone
-            manager.stopUpdatingLocation()
-            manager.startUpdatingLocation()
-            onDebugLog?("GPS nudged (running -> distanceFilter=None for 10s)")
+            manager.desiredAccuracy = kCLLocationAccuracyBest
+            onDebugLog?("GPS nudged (running -> distanceFilter=None, acc=Best for 10s)")
             let restore = DispatchWorkItem { [weak self] in
                 guard let self else { return }
                 self.manager.distanceFilter = self.currentMode.distanceFilterMeters
+                self.manager.desiredAccuracy = self.currentMode.desiredAccuracy
                 self.filterBoostWorkItem = nil
             }
             filterBoostWorkItem = restore
@@ -167,22 +178,31 @@ final class LocationSyncService: NSObject, CLLocationManagerDelegate {
 
     func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let st = manager.authorizationStatus
-        onDebugLog?("GPS auth changed -> \(Self.authLabel(st))")
-        if st == .authorizedAlways {
+        let accStr = (manager.accuracyAuthorization == .reducedAccuracy) ? "reduced" : "full"
+        onDebugLog?("GPS auth changed -> \(Self.authLabel(st)) (acc=\(accStr))")
+        if st == .notDetermined {
+            alwaysPrompted = false
+            UserDefaults.standard.removeObject(forKey: Self.kAlwaysPrompted)
+        } else if st == .authorizedAlways {
             manager.allowsBackgroundLocationUpdates = true
-        } else if st == .authorizedWhenInUse && !alwaysPrompted {
-            alwaysPrompted = true
-            UserDefaults.standard.set(true, forKey: Self.kAlwaysPrompted)
-            // Escalate seamlessly to Always so locked-screen BLE reconnect can start GPS.
-            manager.requestAlwaysAuthorization()
+        } else if st == .authorizedWhenInUse {
+            manager.allowsBackgroundLocationUpdates = true
+            if !alwaysPrompted {
+                alwaysPrompted = true
+                UserDefaults.standard.set(true, forKey: Self.kAlwaysPrompted)
+                // Escalate seamlessly to Always so locked-screen BLE reconnect can start GPS.
+                manager.requestAlwaysAuthorization()
+            }
         }
         onAuthorizationChange?(st)
     }
 
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        if let newest = locations.last {
+            lastRawLocation = newest
+        }
         // Pick the newest location that passes accuracy and freshness filters.
         for loc in locations.reversed() {
-            lastRawLocation = loc
             let age = abs(loc.timestamp.timeIntervalSinceNow)
             if loc.horizontalAccuracy < 0 || loc.horizontalAccuracy > 65 {
                 filteredCount += 1
@@ -206,6 +226,7 @@ final class LocationSyncService: NSObject, CLLocationManagerDelegate {
                 filterBoostWorkItem?.cancel()
                 filterBoostWorkItem = nil
                 manager.distanceFilter = currentMode.distanceFilterMeters
+                manager.desiredAccuracy = currentMode.desiredAccuracy
             }
             onRawSample?(loc, true, "ok")
             onLocationUpdate?(loc)
